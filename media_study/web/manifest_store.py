@@ -265,8 +265,15 @@ class ManifestStore:
         )
         return min(start, fragment.algo_start_frame), max(end, fragment.algo_end_frame)
 
+    # Вызывается после каждой записи манифеста (project_dir) – сервер ставит
+    # сюда приостановку карточек удалённых фрагментов (export/suspend.py).
+    # В тестах и утилитах – None: Anki не трогается.
+    on_save = None
+
     def save(self, manifest: Manifest) -> None:
         manifest.save(self.manifest_path)
+        if ManifestStore.on_save is not None:
+            ManifestStore.on_save(self.project_dir)
 
     # -- внутренние помощники -------------------------------------------------
 

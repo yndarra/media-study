@@ -16,11 +16,12 @@
      в index.json;
   2. для каждой записи без карточки создаётся карточка в Anki. Правка
      вернувшегося фрагмента (границы, текст, говорящие) обновляет ЕГО ЖЕ
-     карточку (поля заметки, история повторений сохраняется). Если же
-     вернувшийся фрагмент объединили или разделили, у результата – новые
-     карточки (старая удаляется, когда все её преемники переданы), и они
-     встают на место старой по порядку фрагментов (resequence, п. 3).
-     Карточки фрагментов, которые удалили, удаляются из Anki;
+     карточку (поля заметки, история повторений сохраняется, флаг
+     снимается). Если же вернувшийся фрагмент объединили или разделили,
+     карточку наследует первый преемник (heir_entry) – тоже с историей,
+     остальные части получают новые карточки по порядку фрагментов
+     (resequence, п. 3). Карточки фрагментов, которые удалили, удаляются из
+     Anki (а до этого – приостановлены, см. export/suspend.py);
   3. после изменений новые карточки всех видео выстраиваются по порядку
      фрагментов (anki.resequence): вставка в середину сдвигает последующие.
   Если Anki закрыт, клипы продолжают резаться, а карточки создаются, как
@@ -121,6 +122,52 @@ def active_successors(manifest: Manifest, fragment_id: str) -> list:
             queue += list(f.split_into or [])
     order = {f.id: k for k, f in enumerate(manifest.fragments)}
     return sorted(result, key=lambda f: order[f.id])
+
+
+def heir_entry(manifest: Manifest, index: list[dict], fragment) -> dict | None:
+    """
+    Запись index.json, карточку которой забирает себе фрагмент fragment.
+
+    Вернувшиеся из Anki фрагменты объединили или разделили: раньше у
+    результата появлялась НОВАЯ карточка, а старая удалялась – вместе с
+    историей повторений (пройденный этап терялся). Теперь карточка
+    наследуется и обновляется на месте, как у простой правки:
+      - объединение A+B -> F: F забирает карточку первого из них (A),
+        карточка B удаляется (_drop_orphans), когда F передан;
+      - разделение A -> A1, A2: карточку A забирает первая часть A1,
+        у A2 – новая карточка (встанет за A1 по порядку фрагментов).
+    Наследник – первый по порядку живой преемник удалённого фрагмента.
+    """
+    by_id = {f.id: f for f in manifest.fragments}
+    order = {f.id: k for k, f in enumerate(manifest.fragments)}
+    candidates = []
+    for entry in index:
+        gone = by_id.get(entry["fragment_id"])
+        if gone is None or gone.status == STATUS_ACTIVE or not entry.get("anki_note_id"):
+            continue
+        successors = active_successors(manifest, entry["fragment_id"])
+        if successors and successors[0].id == fragment.id:
+            candidates.append(entry)
+    candidates.sort(key=lambda e: order.get(e["fragment_id"], 0))
+    return candidates[0] if candidates else None
+
+
+def orphan_entries(manifest: Manifest, index: list[dict]) -> list[dict]:
+    """
+    Записи, карточки которых пора удалить: фрагмент удалён, и все его живые
+    преемники (если есть) уже переданы в Anki. Пока преемник ещё правится –
+    ждём: он может забрать карточку себе (heir_entry).
+    """
+    by_id = {f.id: f for f in manifest.fragments}
+    drop = []
+    for entry in index:
+        fragment = by_id.get(entry["fragment_id"])
+        if fragment is not None and fragment.status == STATUS_ACTIVE:
+            continue
+        if any(not s.exported for s in active_successors(manifest, entry["fragment_id"])):
+            continue
+        drop.append(entry)
+    return drop
 
 
 def pending_fragments(manifest: Manifest, index: list[dict]) -> list:
@@ -259,15 +306,9 @@ class Worker:
 
     def _drop_orphans(self, project: Path, manifest: Manifest, index: list[dict], index_path: Path) -> bool:
         """Записи удалённых фрагментов: карточку (если осталась) — из Anki, запись и клип — прочь."""
-        by_id = {f.id: f for f in manifest.fragments}
-        keep, drop = [], []
-        for entry in index:
-            fragment = by_id.get(entry["fragment_id"])
-            gone = fragment is None or fragment.status != STATUS_ACTIVE
-            # Пока преемник ещё правится (не передан в Anki снова) — ждём:
-            # его карточка займёт место предшественника.
-            waiting = gone and any(not s.exported for s in active_successors(manifest, entry["fragment_id"]))
-            (drop if gone and not waiting else keep).append(entry)
+        drop = orphan_entries(manifest, index)
+        dropped = {id(e) for e in drop}
+        keep = [e for e in index if id(e) not in dropped]
         if not drop:
             return False
         try:
@@ -352,6 +393,10 @@ class Worker:
             # Вернувшийся из Anki фрагмент переделывается под тем же именем клипа
             # (и обновляет ту же карточку), новый — получает следующий номер.
             redo = next((e for e in index if e["fragment_id"] == fragment.id and e.get("redo")), None)
+            # Нет своей записи, но это результат объединения/разделения
+            # вернувшихся фрагментов – наследует карточку предшественника.
+            heir = redo is None and fragment.id not in {e["fragment_id"] for e in index}
+            redo = redo or (heir_entry(manifest, index, fragment) if heir else None)
             number = int(redo["clip"].split(".")[0]) if redo else max((int(e["clip"].split(".")[0]) for e in index), default=0) + 1
             name = f"{number:04d}"
             # "Только озвучка" – звуковой клип и у видео (картинка в Anki не идёт).
@@ -395,6 +440,11 @@ class Worker:
             if redo:
                 entry["anki_note_id"] = redo.get("anki_note_id")
                 entry["anki_deck"] = redo.get("anki_deck")
+                # Обратная карточка – та же (раньше терялась: появлялась вторая).
+                if redo.get("anki_rev_note_id"):
+                    entry["anki_rev_note_id"] = redo["anki_rev_note_id"]
+                if redo["fragment_id"] != fragment.id:
+                    entry["inherited_from"] = redo["fragment_id"]
                 entry["redone_at"] = entry["exported_at"]
                 index[index.index(redo)] = entry
             else:
@@ -402,9 +452,9 @@ class Worker:
             write_json(index_path, index)
             first_line = fragment.text.splitlines()[0][:50] if fragment.text.strip() else "(без текста)"
             print(f"{project.name}: {name}{ext} ({frames} кадров, {clip_path.stat().st_size / 2**20:.1f} МБ) {first_line}", flush=True)
-            # Получился из вернувшегося фрагмента объединением/разделением –
-            # карточка новая (старую не переиспользуем); встанет на место
-            # старой по порядку фрагментов (reorder -> anki.resequence).
+            # Вернувшийся (или наследник объединения/разделения) – обновляется
+            # та же карточка, история повторений сохраняется; новые встают
+            # по порядку фрагментов (reorder -> anki.resequence).
             if entry.get("anki_note_id"):
                 entry["anki_update_pending"] = True
                 self._update_note(project, entry)
@@ -443,7 +493,21 @@ class Worker:
                 pass
             except RuntimeError as error:
                 print(f"Обратные карточки: {error}", flush=True)
+        # Приостановка карточек удалённых фрагментов (export/suspend.py):
+        # наследник забрал карточку – она снова в повторениях.
+        if self._anki_available():
+            from . import suspend
+
+            try:
+                suspend.sync(project)
+            except anki.AnkiUnavailable:
+                pass
+            except RuntimeError as error:
+                print(f"Приостановка карточек: {error}", flush=True)
+        # Ждать Anki: карточки ещё не созданы/не обновлены – или не удалены
+        # карточки удалённых фрагментов (Anki был закрыт).
         waiting = any((not e.get("anki_note_id") and not e.get("orphan")) or e.get("anki_update_pending") for e in index)
+        waiting |= bool(orphan_entries(manifest, index))
         self.drop_local_clips(project, read_json(project / "export" / "index.json", []))
         self.status(project, "waiting_anki" if waiting else "idle",
                     "Жду Anki, чтобы создать карточки" if waiting else "", seconds_per_frame=spf)

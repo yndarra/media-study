@@ -147,6 +147,19 @@ for _name in API_MODULES:
 
 from media_study.web.api.stage3 import _load_anki_cache, _spawn_worker, _stage3_status  # noqa: E402
 from media_study.web.api.agent import _ensure_batch_poller  # noqa: E402
+from media_study.export import suspend as _suspend  # noqa: E402
+from media_study.web.manifest_store import ManifestStore as _Store  # noqa: E402
+
+# Удалили/слили фрагмент, у которого есть карточка, – карточка сразу
+# приостанавливается в Anki (не попадается в повторениях до удаления очередью),
+# вернули – возвращается. Плюс один раз при запуске – для уже удалённых.
+_Store.on_save = _suspend.schedule
+try:
+    for _item in library.list_projects(DATA_DIR):
+        if _item["state"] == "ready":
+            _suspend.schedule(project(_item["id"]).dir)
+except Exception as error:
+    print(f"Приостановка карточек удалённых фрагментов: {error}", flush=True)
 
 
 # Если приложение открыли, а в очереди Anki что-то осталось (например,

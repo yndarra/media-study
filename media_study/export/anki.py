@@ -158,13 +158,11 @@ def card_content(text: str, known_speakers: set[str] | None, unvoiced: bool = Fa
     """
     Текст лица (без имён говорящих), говорящие и метки-признаки карточки
     (без_текста / без_автора) — общее для создания и обновления карточки.
-    unvoiced — не озвученная реплика: над репликой молчащего героя остаётся
-    подпись "Rover:" (видео нет — иначе непонятно, чья это реплика).
+    unvoiced — не озвученная реплика (без клипа): на лице только сама
+    фраза, без подписи "Rover:" (раньше подпись стояла над репликой; чья
+    реплика – видно по серой строке говорящих, как на остальных карточках).
     """
-    from media_study.core.manifest import UNVOICED_SPEAKERS
-
-    labeled = set(UNVOICED_SPEAKERS) if unvoiced else set()
-    clean, speakers, anonymous = split_speakers_ex(text, known_speakers or set(), labeled)
+    clean, speakers, anonymous = split_speakers_ex(text, known_speakers or set())
     flags = {"no_text": not text.strip(), "no_speaker": bool(known_speakers) and anonymous}
     return clean, speakers, flags
 
@@ -184,7 +182,7 @@ def add_clip_note(deck: str, clip_path, media_name: str, text: str, project: str
     """
     Кладёт клип в медиа Anki и создаёт заметку. Имена говорящих из текста
     уходят в метки (split_speakers). unvoiced — карточка без клипа (только
-    текст, с подписью "Rover:"). Возвращает id заметки.
+    текст). Возвращает id заметки.
     """
     text, speakers, flags = card_content(text, known_speakers, unvoiced)
     if not unvoiced:
@@ -489,7 +487,8 @@ COLOR_DEFAULTS = {"en": "#c9b6ff", "ru": "#f6edcf", "dash": "#7d7d88", "who": "#
 SERVICE_TAGS = {TAG_NO_TEXT, TAG_NO_SPEAKER, "агент_перевод", "leech", "marked"}
 
 _MARK_SPAN = re.compile(r'<span class="ms-(?:en|ru|dash)"[^>]*>(.*?)</span>', re.S)
-_WHO_DIV = re.compile(r'(?:<br\s*/?>\s*)?<div class="ms-who"[^>]*>(.*?)</div>', re.S)
+# Вместе со строкой имён снимаются и переносы перед ней (до двух – пустая строка).
+_WHO_DIV = re.compile(r'(?:<br\s*/?>\s*){0,2}<div class="ms-who"[^>]*>(.*?)</div>', re.S)
 _BREAKS = re.compile(r"(<br\s*/?>|</?ul>|</?li>|</?div[^>]*>)", re.I)
 
 
@@ -571,10 +570,6 @@ def speakers_from_tags(tags: list[str]) -> list[str]:
             if t not in SERVICE_TAGS and not t.lower().startswith(TAG) and "::" not in t]
 
 
-# Отступ строки говорящих от предыдущей строки карточки.
-WHO_GAP = "0.6em"
-
-
 def decorate(front: str, back: str, speakers: list[str] | None = None, colors: dict | None = None) -> tuple[str, str]:
     """Поля карточки в цветах + строка говорящих в конце (см. выше)."""
     c = colors or card_colors()
@@ -586,13 +581,21 @@ def decorate(front: str, back: str, speakers: list[str] | None = None, colors: d
     if has_back:
         back = _paint_back(back, c)
     if names:
-        # Отступ сверху – строка имён отделена от реплик (иначе сливалась с
-        # последней строкой текста). Стиль – прямо в поле: тип заметок общий.
-        div = f'<div class="ms-who" style="color:{c["who"]};margin-top:{WHO_GAP}">{html.escape(names, quote=False)}</div>'
+        # Строка имён отделена от реплик обычной пустой строкой – как блоки
+        # оборота между собой (перевод / разбор слов, agent.py): <br><br>,
+        # после списка <ul> (он сам блок) – один <br>. Цвет – прямо в поле:
+        # тип заметок общий.
+        div = f'<div class="ms-who" style="color:{c["who"]}">{html.escape(names, quote=False)}</div>'
+
+        def with_names(field: str) -> str:
+            if not field.strip():
+                return div
+            return field + ("<br>" if field.rstrip().endswith("</ul>") else "<br><br>") + div
+
         if has_back:
-            back += div
+            back = with_names(back)
         else:
-            front += div
+            front = with_names(front)
     return front, back
 
 
